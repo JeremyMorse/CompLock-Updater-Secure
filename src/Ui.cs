@@ -218,7 +218,7 @@ namespace CompLock
                     }
                     else Th.Text(g, paint, tag, Th.Caps, Th.Muted, tr.X, tr.Y + Th.Px(3));
                     string href = upd.Str("href");
-                    if (href != null) Hot(tr, paint, delegate { MainForm.Open(Web.Base + href); });
+                    if (Guard.IsSiteLink(href)) Hot(tr, paint, delegate { MainForm.Open(Web.Base + href); });
                     ax += tagW + Th.Px(10);
                 }
             }

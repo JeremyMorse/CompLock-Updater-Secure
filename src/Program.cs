@@ -20,10 +20,10 @@ namespace CompLock
         [STAThread]
         static int Main(string[] args)
         {
-            Web.Init();
             string mode = args.Length > 0 ? args[0] : "";
             try
             {
+                Web.Init();
                 if (mode == "--gameinfo") return Gameinfo(args);
                 if (mode == "--find")
                 {

@@ -11,6 +11,7 @@ namespace CompLock
         public string Name;
         public long Size, CSize;
         public uint Crc;
+        public string Sha256;
         public List<string> Urls = new List<string>();
     }
 
@@ -51,6 +52,7 @@ namespace CompLock
 
         public Pack(JObj d)
         {
+            Guard.CheckPack(d);
             D = d;
             Base = d.Objs("base"); Options = d.Objs("option"); Groups = d.Objs("group");
             Files = d.Obj("files") ?? new JObj();
@@ -191,6 +193,7 @@ namespace CompLock
                 part.Name = q.Str("name"); part.Size = q.Long("size"); part.CSize = q.Long("csize"); part.Crc = (uint)q.Long("crc");
                 if (q["url"] is string) part.Urls.Add((string)q["url"]);
                 else foreach (object u in q.Arr("url")) part.Urls.Add((string)u);
+                part.Sha256 = q.Str("sha256");
                 p.Parts.Add(part);
             }
             return p;

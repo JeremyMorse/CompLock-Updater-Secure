@@ -43,13 +43,23 @@ namespace CompLock
         public static void Init()
         {
             string s = Environment.GetEnvironmentVariable("COMPLOCK_SITE");
-            if (!string.IsNullOrEmpty(s)) Base = s.TrimEnd('/');
+            if (!string.IsNullOrEmpty(s))
+            {
+                if (!Guard.IsHttpsSite(s.TrimEnd('/') + "/")) throw new Exception("COMPLOCK_SITE has to be an https site, like https://deadlockconfig.com");
+                Base = s.TrimEnd('/');
+            }
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; }
             catch { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
             ServicePointManager.DefaultConnectionLimit = 4;
         }
 
-        public static HttpWebResponse Get(string url, int timeoutMs) { return (HttpWebResponse)Request(url, timeoutMs).GetResponse(); }
+        public static HttpWebResponse Get(string url, int timeoutMs)
+        {
+            HttpWebResponse r = (HttpWebResponse)Request(url, timeoutMs).GetResponse();
+            try { Guard.SameSite(r.ResponseUri); }
+            catch { r.Close(); throw; }
+            return r;
+        }
         public static HttpWebRequest Request(string url, int timeoutMs)
         {
             HttpWebRequest q = (HttpWebRequest)WebRequest.Create(url);
@@ -57,6 +67,7 @@ namespace CompLock
             q.Timeout = timeoutMs;
             q.ReadWriteTimeout = Math.Max(timeoutMs, 30000);
             q.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            q.MaximumAutomaticRedirections = 3;
             return q;
         }
 
@@ -65,6 +76,7 @@ namespace CompLock
             JObj d = Json.Parse(json) as JObj;
             if (d == null || d.Obj("files") == null || d.Arr("base") == null || d.Arr("option") == null || d.Str("gameinfo") == null)
                 throw new Exception("the site's pack data isn't in the form this app knows");
+            Guard.CheckPack(d);
             return d;
         }
 
@@ -393,6 +405,8 @@ namespace CompLock
                 s.Exists = true;
                 s.Pack = o.Str("pack") ?? "";
                 s.Files = o.Obj("files") ?? new JObj();
+                foreach (string n in new List<string>(s.Files.Keys))
+                    if (!Guard.IsPakName(n) || s.Files.Obj(n) == null) { Log.Write("state: dropped an entry that isn't a pak: " + n); s.Files.Remove(n); }
                 JObj g = o.Obj("gameinfo");
                 if (g != null) { s.GiSize = g.Long("size"); s.GiCrc = (uint)g.Long("crc"); }
                 if (o.Has("video")) s.Video = o.Bool("video");
@@ -510,7 +524,7 @@ namespace CompLock
 
     static class Installer
     {
-        static readonly Regex PakName = new Regex("^pak(\\d\\d)_(dir|\\d{3})\\.vpk$", RegexOptions.IgnoreCase);
+        static readonly Regex PakName = Guard.PakName;
         static readonly Dictionary<string, uint> crcCache = new Dictionary<string, uint>();
 
         static uint CrcOf(string path, State st)
@@ -662,7 +676,7 @@ namespace CompLock
                 {
                     c.Owner[p] = pf;
                     wanted.Add(p.Name);
-                    string path = Path.Combine(c.Addons, p.Name);
+                    string path = Guard.Pak(c.Addons, p.Name);
                     bool foreign = false;
                     if (File.Exists(path))
                     {
@@ -699,8 +713,8 @@ namespace CompLock
 
             foreach (string n in owned)
             {
-                if (wanted.Contains(n)) continue;
-                string path = Path.Combine(c.Addons, n);
+                if (wanted.Contains(n) || !Guard.IsPakName(n)) continue;
+                string path = Guard.Pak(c.Addons, n);
                 if (!File.Exists(path)) continue;
                 JObj e = c.St.Files.Obj(n);
                 bool mine = known.ContainsKey(path) || e == null;
@@ -761,7 +775,8 @@ namespace CompLock
 
         static void Fetch(PakPart p, string dest, Action<int> tick)
         {
-            using (PartStream src = new PartStream(p.Urls, tick))
+            string want = Guard.HashOf(p.Urls[0]);
+            using (PartStream src = new PartStream(p.Urls, tick) { Limit = p.CSize })
             using (DeflateStream z = new DeflateStream(src, CompressionMode.Decompress))
             using (FileStream f = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
             using (SHA256 sha = SHA256.Create())
@@ -781,8 +796,8 @@ namespace CompLock
                 while (src.Read(buf, 0, buf.Length) > 0) { }
                 sha.TransformFinalBlock(buf, 0, 0);
                 string hex = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
-                Match m = Regex.Match(p.Urls[0], "\\.([0-9a-f]{10})(\\.\\d+)?\\.z$");
-                if (n != p.Size || (crc ^ 0xFFFFFFFFu) != p.Crc || src.Total != p.CSize || (m.Success && !hex.StartsWith(m.Groups[1].Value)))
+                if (n != p.Size || (crc ^ 0xFFFFFFFFu) != p.Crc || src.Total != p.CSize || !hex.StartsWith(want, StringComparison.Ordinal)
+                    || (p.Sha256 != null && hex != p.Sha256))
                     throw new Exception(p.Name + " didn't check out; nothing replaced");
             }
         }
@@ -848,7 +863,7 @@ namespace CompLock
                 progress(0, total);
                 foreach (PakPart p in todo)
                     if (!c.Reuse.ContainsKey(p))
-                        Fetch(p, Path.Combine(tmp, p.Name), delegate (int n) { got += n; progress(got, total); });
+                        Fetch(p, Guard.Pak(tmp, p.Name), delegate (int n) { got += n; progress(got, total); });
                 HashSet<int> taken = new HashSet<int>();
                 Dictionary<string, string> renamed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (PakPart p in todo)
@@ -874,25 +889,26 @@ namespace CompLock
                     }
                 }
                 foreach (PakPart p in todo)
-                    if (c.Reuse.ContainsKey(p) && File.Exists(c.Reuse[p])) File.Move(c.Reuse[p], Path.Combine(tmp, p.Name));
-                    else if (c.Reuse.ContainsKey(p)) Fetch(p, Path.Combine(tmp, p.Name), delegate { });
+                    if (c.Reuse.ContainsKey(p) && File.Exists(c.Reuse[p])) File.Move(Guard.Pak(c.Addons, Path.GetFileName(c.Reuse[p])), Guard.Pak(tmp, p.Name));
+                    else if (c.Reuse.ContainsKey(p)) Fetch(p, Guard.Pak(tmp, p.Name), delegate { });
                 foreach (PakPart p in todo)
                 {
-                    string to = Path.Combine(c.Addons, p.Name);
+                    string to = Guard.Pak(c.Addons, p.Name);
                     if (File.Exists(to)) File.Delete(to);
-                    File.Move(Path.Combine(tmp, p.Name), to);
+                    File.Move(Guard.Pak(tmp, p.Name), to);
                     c.St.Files[p.Name] = State.Entry(c.Owner[p].File, new FileInfo(to), p.Crc, false);
                     if (!res.Updated.Contains(c.Owner[p].Title)) res.Updated.Add(c.Owner[p].Title);
                 }
                 foreach (string n in plan.Keep)
                 {
-                    string path = Path.Combine(c.Addons, n);
+                    if (!Guard.IsPakName(n)) continue;
+                    string path = Guard.Pak(c.Addons, n);
                     if (File.Exists(path)) c.St.Files[n] = State.Entry("", new FileInfo(path), Crc32.OfFile(path), true);
                 }
                 if (plan.Stale)
                     foreach (string n in c.Stale)
                     {
-                        string path = Path.Combine(c.Addons, n);
+                        string path = Guard.Pak(c.Addons, n);
                         if (File.Exists(path)) { File.Delete(path); res.Removed.Add(n); }
                         c.St.Files.Remove(n);
                     }
@@ -910,6 +926,7 @@ namespace CompLock
                 string gi = Path.Combine(c.Citadel, "gameinfo.gi");
                 if (plan.Gameinfo != null)
                 {
+                    Guard.CheckGameinfo(plan.Gameinfo);
                     byte[] want = new UTF8Encoding(false).GetBytes(GameinfoPaths.Keep(plan.Gameinfo, ReadText(gi)));
                     if (File.Exists(gi) && (c.Gameinfo == Gi.Reset || (c.Gameinfo == Gi.Edited && !File.Exists(gi + ".complock-bak"))))
                     {
@@ -977,7 +994,8 @@ namespace CompLock
             bool any = false;
             foreach (string n in owned)
             {
-                string path = Path.Combine(addons, n);
+                if (!Guard.IsPakName(n)) { Log.Write("remove: refused " + n); continue; }
+                string path = Guard.Pak(addons, n);
                 if (File.Exists(path)) { File.Delete(path); any = true; }
             }
             foreach (string n in new string[] { "mods.txt", "complock.json" })
@@ -1001,6 +1019,7 @@ namespace CompLock
         HttpWebResponse resp;
         Stream cur;
         public long Total;
+        public long Limit = long.MaxValue;
 
         public PartStream(List<string> urls, Action<int> tick) { this.urls = urls; this.tick = tick; }
 
@@ -1011,12 +1030,19 @@ namespace CompLock
                 if (cur == null)
                 {
                     if (next >= urls.Count) return 0;
+                    Guard.HashOf(urls[next]);
                     req = Web.Request(Web.Base + urls[next++], 30000);
                     resp = (HttpWebResponse)req.GetResponse();
+                    Guard.SameSite(resp.ResponseUri);
                     cur = resp.GetResponseStream();
                 }
                 int r = cur.Read(buffer, offset, count);
-                if (r > 0) { Total += r; tick(r); return r; }
+                if (r > 0)
+                {
+                    Total += r;
+                    if (Total > Limit) throw new Exception("a download is larger than the site says; nothing replaced");
+                    tick(r); return r;
+                }
                 cur.Dispose(); resp.Close(); cur = null; resp = null;
             }
         }
